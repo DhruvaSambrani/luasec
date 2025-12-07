@@ -12,6 +12,7 @@ local ssl    = require("ssl")
 local ltn12  = require("ltn12")
 local http   = require("socket.http")
 local url    = require("socket.url")
+local mime   = require("mime")
 
 local try    = socket.try
 
@@ -70,30 +71,110 @@ local function reg(conn)
    end
 end
 
+-- Check if a host matches the no_proxy list
+local function should_bypass_proxy(host, no_proxy_str)
+    if not no_proxy_str or no_proxy_str == "" then return false end
+
+    -- Normalize host to lower case for comparison
+    host = string.lower(host)
+
+    for pattern in string.gmatch(no_proxy_str, "([^,]+)") do
+        -- Trim whitespace
+        pattern = string.gsub(pattern, "^%s*(.-)%s*$", "%1")
+        pattern = string.lower(pattern)
+
+        if pattern == "*" then return true end
+
+        -- Exact match (e.g. "localhost")
+        if host == pattern then return true end
+
+        -- Domain suffix match (e.g. ".google.com" matches "mail.google.com")
+        if string.sub(pattern, 1, 1) == "." then
+            if string.sub(host, -#pattern) == pattern then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- Return a function which performs the SSL/TLS connection.
-local function tcp(params)
+local function tcp(params, custom_create)
    params = params or {}
-   -- Default settings
-   for k, v in pairs(cfg) do 
+
+   -- Apply default TLS settings
+   for k, v in pairs(cfg) do
       params[k] = params[k] or v
    end
+
    -- Force client mode
    params.mode = "client"
-   -- 'create' function for LuaSocket
+
+   local create = custom_create or params.create or socket.tcp
+
+   -- Determine Proxy
+   local proxy_url = params.proxy or http.PROXY
+   local proxy = nil
+
+   -- Capture target host for logic
+   local target_host = params.host
+   local target_port = tonumber(params.port) or _M.PORT
+
+   -- Check NO_PROXY environment variables
+   local no_proxy_env = params.noproxy or http.NOPROXY
+
+   if proxy_url then
+       -- If host is in no_proxy list, ignore the proxy setting
+       if should_bypass_proxy(target_host, no_proxy_env) then
+           proxy = nil
+       else
+           proxy = url.parse(proxy_url)
+       end
+   end
+
    return function ()
       local conn = {}
-      conn.sock = try(socket.tcp())
+      conn.sock = try(create())
+
       local st = getmetatable(conn.sock).__index.settimeout
       function conn:settimeout(...)
          return st(self.sock, _M.TIMEOUT)
       end
-      -- Replace TCP's connection function
+
       function conn:connect(host, port)
-         try(self.sock:connect(host, port))
+         if proxy then
+             try(self.sock:connect(proxy.host, proxy.port))
+
+             local msg = "CONNECT " .. target_host .. ":" .. target_port .. " HTTP/1.1\r\n"
+             msg = msg .. "Host: " .. target_host .. ":" .. target_port .. "\r\n"
+
+             if proxy.user and proxy.password then
+                local auth = mime.b64(proxy.user .. ":" .. proxy.password)
+                msg = msg .. "Proxy-Authorization: Basic " .. auth .. "\r\n"
+             end
+             msg = msg .. "\r\n"
+
+             try(self.sock:send(msg))
+
+             local line, err = try(self.sock:receive())
+             local code = string.match(line, "HTTP/%d%.%d (%d%d%d)")
+
+             repeat
+                 line, err = try(self.sock:receive())
+             until line == "" or line == nil
+
+             if code ~= "200" then 
+                 return nil, "proxy connection failed: " .. tostring(code)
+             end
+         else
+             try(self.sock:connect(host, port))
+         end
+
          self.sock = try(ssl.wrap(self.sock, params))
-         self.sock:sni(host)
+         self.sock:sni(target_host)
          self.sock:settimeout(_M.TIMEOUT)
          try(self.sock:dohandshake())
+
          reg(self)
          return 1
       end
@@ -105,32 +186,27 @@ end
 -- Main Function
 --------------------------------------------------------------------
 
--- Make a HTTP request over secure connection.  This function receives
---  the same parameters of LuaSocket's HTTP module (except 'proxy' and
---  'redirect') plus LuaSec parameters.
---
--- @param url mandatory (string or table)
--- @param body optional (string)
--- @return (string if url == string or 1), code, headers, status
---
 local function request(url, body)
   local result_table = {}
   local stringrequest = type(url) == "string"
+
   if stringrequest then
     url = urlstring_totable(url, body, result_table)
   else
     url.url = default_https_port(url.url)
   end
-  if http.PROXY or url.proxy then
-    return nil, "proxy not supported"
-  elseif url.redirect then
-    return nil, "redirect not supported"
-  elseif url.create then
-    return nil, "create function not permitted"
-  end
-  -- New 'create' function to establish a secure connection
-  url.create = tcp(url)
+
+  local t_url = require("socket.url").parse(url.url)
+  url.host = t_url.host
+  url.port = t_url.port
+
+  local custom_create = url.create
+
+  url.create = tcp(url, custom_create)
+  url.proxy = nil
+
   local res, code, headers, status = http.request(url)
+
   if res and stringrequest then
     return table.concat(result_table), code, headers, status
   end
